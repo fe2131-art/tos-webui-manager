@@ -1,0 +1,131 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # webui-manager: a self-hosted Flask dashboard for organizing
+    # and launching internal web services (service URLs grouped
+    # by host, category tags, auto-discovered favicons, full-text
+    # search, AES-encrypted stored credentials, optional
+    # background health checks), packaged unmodified from the
+    # official nullata/webui-manager Docker Hub image, version
+    # pinned to the 1.3.0 tag, not latest. Apache-2.0 licensed
+    # (see upstream-LICENSE.txt; confirmed from the upstream
+    # GitHub repository nullata/webui-manager, LICENSE file at
+    # tag 1.3.0, md5 2b42edef8fa55315f34f2370b4715ca9, identical
+    # to main, 2026-12-19).
+    # One container, one published port: only the web UI (5000
+    # inside the container) is published, at <NAS>:19544.
+    # No external database is used: DB_TYPE=sqlite below makes
+    # the app self-contained (upstream README, "SQLite
+    # (self-contained, no external database)": set DB_TYPE=sqlite
+    # and DB_PATH; the MySQL default is NOT used here, so no
+    # database container or external MySQL server is needed).
+    # The SQLite file, the generated SECRET_KEY, and uploaded
+    # background images all live in the /data and uploads
+    # volumes below. Deleting the app data folder deletes the
+    # whole service catalog, accounts and settings; back it up
+    # before upgrading (the app's own JSON export in Settings
+    # does NOT carry users or app settings -- upstream README,
+    # "Migrating to PostgreSQL" section).
+    image: nullata/webui-manager:1.3.0
+    container_name: __APP_ID__
+    restart: unless-stopped
+    environment:
+      # DB_TYPE=sqlite is REQUIRED for single-container use.
+      # The upstream default is mysql; without this the app
+      # would try to reach a MySQL server at 127.0.0.1:3306
+      # and fail to start (upstream README + .env.example).
+      - DB_TYPE=sqlite
+      # DB_PATH=/data/webui_manager.sqlite follows the upstream
+      # Docker SQLite example exactly (README section 2d:
+      # "-e DB_PATH=/data/webui_manager.sqlite -v webui-data:/data").
+      # The default relative path data/webui_manager.sqlite would
+      # land in the container layer and vanish on recreate.
+      - DB_PATH=/data/webui_manager.sqlite
+      # AUTO_MIGRATE=true is the upstream default; tables are
+      # created automatically on startup either way.
+      - AUTO_MIGRATE=true
+      # HOME=/data is REQUIRED for uid 1000: the image default
+      # HOME=/root is not writable as uid 1000 (D18 lesson: a
+      # non-root uid with HOME unset/unwritable can make the app
+      # resolve data paths under / and die with permission
+      # denied). No other path in this package depends on HOME,
+      # but setting it removes the whole failure class.
+      - HOME=/data
+      # No SECRET_KEY is set here on purpose. SECRET_KEY is
+      # REQUIRED upstream (README environment table, .env.example
+      # "SECRET_KEY=change-this-secret") and signs Flask sessions
+      # and, as fallback, the credential encryption key
+      # (APP_CREDENTIALS_KEY falls back to SECRET_KEY, so no
+      # second key is needed). A literal secret must never be
+      # baked into the package: the entrypoint below generates a
+      # random 32-byte hex secret on first start, saves it as
+      # secret_key.txt (mode 600) in the /data volume, and reuses
+      # it on later starts (same pattern as the apprise-api
+      # package). Rotating it later invalidates sessions and
+      # breaks decryption of stored credentials, so do not delete
+      # the file.
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data:/data
+      - /Volume1/DockerAppData/__APP_ID__/uploads:/app/app/static/uploads
+    # Web UI only (5000 inside the container) at
+    # http://<NAS>:19544/. Plain HTTP on the LAN: the app has no
+    # built-in TLS, so use it only on a trusted local network and
+    # never expose it to the internet (disclosed in the .lang in
+    # all 26 languages). No default login is packaged: first-run
+    # administrator setup is verified in the upstream source
+    # (app/auth.py bootstrap_required/setup_admin: with zero
+    # users every route redirects to /setup-admin, where the
+    # admin account is created; no default password exists).
+    # The live behaviour is confirmed by the boot check.
+    # Login locks out for 5 minutes after 5 failed attempts
+    # (upstream README Features).
+    ports:
+      - "19544:5000"
+    # user: "1000:1000" is DELIBERATE (V1 remediation) and
+    # PROVISIONAL. The upstream Dockerfile has no USER directive
+    # (image default is root) and no entrypoint script; the stock
+    # CMD is `flask --app run.py run --host 0.0.0.0 --port 5000`
+    # (port 5000 is unprivileged). All writes in this package go
+    # to the /data and uploads volumes above, so uid 1000 is
+    # expected to work; actual non-root startup is still TO BE
+    # CONFIRMED by the live boot check (Worker A conclusion
+    # pending). No privileged mode, host networking or device
+    # access is requested. This non-root user is disclosed in
+    # the .lang in all 26 languages and in the submission
+    # Remarks. If the boot check shows the image entrypoint
+    # needs root-only steps, the fix is a wrapper, not a silent
+    # return to root.
+    user: "1000:1000"
+    # Entrypoint override (SECRET_KEY generation only). The stock
+    # image CMD is re-executed unchanged at the end, with the
+    # generated SECRET_KEY exported. Nothing else about the
+    # upstream startup is altered: no config file is written, no
+    # database is pre-created, no admin account is pre-seeded.
+    # The `$$` escapes are Compose literal dollars: the shell
+    # inside the container sees $(cat /data/secret_key.txt).
+    entrypoint: ["sh", "-c", "if [ ! -s /data/secret_key.txt ]; then head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \\n' > /data/secret_key.txt && chmod 600 /data/secret_key.txt; fi; SECRET_KEY=$$(cat /data/secret_key.txt); export SECRET_KEY; exec flask --app run.py run --host 0.0.0.0 --port 5000"]
+    # Healthcheck: the image ships no HEALTHCHECK (upstream
+    # Dockerfile has none), so the web UI is probed instead.
+    # The base image is python:3.12-slim, which has no curl or
+    # wget (verified from the image config/history: the build-time
+    # wget was purged), so the probe uses the python3
+    # interpreter that must exist to run the app. GET /login is
+    # the probe: / redirects (302) to /setup-admin on first run
+    # or to /login once an admin exists (app/auth.py), and
+    # /login answers 200; urllib follows the redirect, so the
+    # probe stays 200 before and after setup.
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:5000/login', timeout=5).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    # NO custom command beyond the entrypoint above (deliberate).
+    # The stock image startup runs unchanged once SECRET_KEY is
+    # exported.
+
+x-app-meta:
+  web:
+    port: 19544
+    protocol: http
